@@ -1,0 +1,49 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  cpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.10", "3.12"]
+    env:
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+      ITK_GLOBAL_DEFAULT_NUMBER_OF_THREADS: "2"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+      - name: Install CPU dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install torch==2.8.0 --index-url https://download.pytorch.org/whl/cpu
+          python -m pip install -r requirements-dev.txt
+      - name: Check source
+        run: |
+          ruff check .
+          ruff format --check .
+      - name: Test CPU pipeline
+        run: python -m unittest discover -s tests -v
+      - name: Exercise CLI with synthetic data
+        run: |
+          python synthetic.py --output runs/ci --cases 5 --size 12
+          python main.py --data-dir runs/ci/prepared --output runs/model --epochs 1 --test-fraction 0.2 --base-channels 1
+          python test.py --data-dir runs/ci/prepared --checkpoint runs/model/best.pt --output runs/eval --subset test
+          case_id=$(python -c "import json; print(json.load(open('runs/model/split.json'))['test'][0])")
+          python check_result.py --data-dir runs/ci/prepared --predictions runs/eval --case-id "$case_id" --output runs/preview.png

@@ -1,142 +1,278 @@
-from __future__ import print_function, division
-import torch
-import torch.optim as optim
-import numpy as np
-import time
+"""Train a 3D dual encoder and select the best epoch on validation cases."""
+
 import argparse
-# from network import *
-from model import *
-# from loss import *
-from dice_loss import *
-import torch.nn.functional as F
-import os
-from os.path import join
+import csv
+import json
+import math
+import platform
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+from typing import Optional
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader
+
+from dataset import TrainDataset, case_ids, make_split, validate_split
+from inference import evaluate, resolve_device
+from loss import LOSS_NAMES, segmentation_loss
+from metrics import summarize
+from model import VARIANTS, seg_net
 
 
-os.environ['CUDA_VISIBLE_DEVICES'] = '0'
+@dataclass
+class Config:
+    variant: str = "dual_attention"
+    base_channels: int = 8
+    loss: str = "dice_bce"
+    batch_size: int = 1
+    lr: float = 1e-4
+    seed: int = 42
+    patch_size: Optional[list] = None
+    augment: bool = False
+    amp: bool = False
+    overlap: float = 0.5
+    threshold: float = 0.5
+    val_every: int = 1
+
+    def __post_init__(self):
+        if self.variant not in VARIANTS or self.loss not in LOSS_NAMES:
+            raise ValueError("Invalid variant or loss")
+        if self.lr <= 0 or not math.isfinite(self.lr) or self.seed < 0:
+            raise ValueError("Use a finite positive learning rate and nonnegative seed")
+        if min(self.batch_size, self.base_channels, self.val_every) < 1:
+            raise ValueError("Batch size, channel width and validation interval must be positive")
+        if self.patch_size is not None and (len(self.patch_size) != 3 or min(self.patch_size) < 1):
+            raise ValueError("Use three positive patch dimensions")
+        if not 0 < self.threshold < 1 or not 0 <= self.overlap < 1:
+            raise ValueError("Require 0 < threshold < 1 and 0 <= overlap < 1")
 
 
-def get_data():
-    image_name = r"C:/Users/Windows/Desktop/ZYZ/BraTS/BraTS_training_data/preprocessed data/finalImage350.npy"
-    mask_name = r"C:/Users/Windows/Desktop/ZYZ/BraTS/BraTS_training_data/preprocessed data/finalMask350.npy"
-    # image_name = r"C:/Users/Windows/Desktop/ZYZ/BraTS/BraTS_training_data/preprocessed data/image/BraTS20_Training_009.npy"
-    # mask_name = r"C:/Users/Windows/Desktop/ZYZ/BraTS/BraTS_training_data/preprocessed data/mask/BraTS20_Training_009.npy"
-    image = np.load(image_name)
-    # the size of image is (350, 160, 160, 160, 4) (batch_size, depth, height, width, channel)
-    mask = np.load(mask_name)
-    # the size of mask is (350, 160, 160, 160, 3) (batch_size, depth, height, width, channel)
-
-    # image = np.reshape(image, (1, 160, 160, 160, 4))
-    # mask = np.reshape(mask, (1, 160, 160, 160, 3))
-
-    image = np.transpose(image, (0, 4, 1, 2, 3))  # (batch_size, channel, depth, height, width)
-    mask = np.transpose(mask, (0, 4, 1, 2, 3))  # (batch_size, channel, depth, height, width)
-    return image, mask
+def write_json(path, obj):
+    Path(path).write_text(json.dumps(obj, indent=2, allow_nan=False) + "\n", encoding="utf-8")
 
 
-def minibatch(images, GT, batch_size):
-    n = len(images)
-    for i in range(0, n, batch_size):
-        yield images[i:i+batch_size], GT[i:i+batch_size]
+def write_csv(path, rows):
+    with Path(path).open("w", encoding="utf-8", newline="") as stream:
+        writer = csv.DictWriter(stream, fieldnames=rows[0].keys(), lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(rows)
 
 
-if __name__ == '__main__':
-    parser = argparse.ArgumentParser()
-    parser.add_argument('--num_epoch', metavar='int', nargs=1, default=['2001'],
-                        help='number of epochs')
-    parser.add_argument('--batch_size', metavar='int', nargs=1, default=['2'],
-                        help='batch_size')
-    parser.add_argument('--lr', metavar='float', nargs=1,
-                        default=['0.0001'], help='initial learning rate')
-    parser.add_argument('--debug', action='store_true', help='debug mode')
-    parser.add_argument('--savefig', action='store_true', help='Save output images and masks')
-    parser.add_argument('--num_epoch_decay', type=int, default=70)
+def save_checkpoint(path, obj):
+    temporary = path.with_suffix(".tmp")
+    torch.save(obj, temporary)
+    temporary.replace(path)
 
+
+def load_model(checkpoint, device):
+    """Load a run checkpoint or the original torch.save(state_dict) .npz file."""
+    state = torch.load(checkpoint, map_location="cpu", weights_only=True)
+    if "model" not in state:
+        # State dictionaries from the original training script have no config.
+        state = {"config": asdict(Config(variant="legacy", loss="original")), "model": state}
+    cfg = Config(**state["config"])
+    model = seg_net(cfg.base_channels, cfg.variant)
+    model.load_state_dict(state["model"], strict=True)
+    return model.to(device).eval(), cfg, state.get("split"), state.get("epoch")
+
+
+def train(data_dir, output, split, cfg, epochs, device="auto", workers=0, resume=False):
+    """Train through the requested total epoch. The test subset is never scored here."""
+    output = Path(output)
+    device = resolve_device(device)
+    if epochs < 1 or workers < 0:
+        raise ValueError("epochs must be positive and workers nonnegative")
+    if cfg.amp and device.type != "cuda":
+        raise ValueError("Mixed precision requires a CUDA device")
+    validate_split(split, case_ids(data_dir))
+    output.mkdir(parents=True, exist_ok=True)
+    if not resume and any(output.iterdir()):
+        raise FileExistsError(f"Use --resume or a new run directory, {output} is not empty")
+    torch.manual_seed(cfg.seed)
+    torch.backends.cudnn.benchmark = False
+    torch.backends.cudnn.deterministic = True
+    model = seg_net(cfg.base_channels, cfg.variant).to(device)
+    optimizer = torch.optim.Adam(
+        (p for p in model.parameters() if p.requires_grad), lr=cfg.lr, betas=(0.5, 0.999)
+    )
+    scaler = torch.amp.GradScaler("cuda", enabled=cfg.amp)
+    start, best, history = 1, -1.0, []
+    if resume:
+        state = torch.load(output / "last.pt", map_location="cpu", weights_only=True)
+        if state["config"] != asdict(cfg) or state["split"] != split:
+            raise ValueError("Training settings or partition changed since last.pt")
+        start = state["epoch"] + 1
+        if start > epochs:
+            raise ValueError(f"--epochs must be at least {start} to resume")
+        if not (output / "best.pt").is_file():
+            raise FileNotFoundError("Missing best.pt in the run being resumed")
+        model.load_state_dict(state["model"])
+        optimizer.load_state_dict(state["optimizer"])
+        scaler.load_state_dict(state["scaler"])
+        best, history = state["best_dice"], state["history"]
+        del state
+
+    dataset = TrainDataset(data_dir, split["train"], cfg.seed, cfg.patch_size, cfg.augment)
+    generator = torch.Generator()
+    loader = DataLoader(
+        dataset,
+        batch_size=cfg.batch_size,
+        shuffle=True,
+        generator=generator,
+        num_workers=workers,
+        pin_memory=device.type == "cuda",
+    )
+    write_json(output / "split.json", split)
+    write_json(output / "config.json", asdict(cfg))
+    write_json(
+        output / "run.json",
+        {
+            "epochs": epochs,
+            "workers": workers,
+            "device": str(device),
+            "python": platform.python_version(),
+            "torch": str(torch.__version__),
+            "numpy": np.__version__,
+            "parameters": sum(p.numel() for p in model.parameters()),
+            "trainable_parameters": sum(p.numel() for p in model.parameters() if p.requires_grad),
+        },
+    )
+    for epoch in range(start, epochs + 1):
+        t0 = time.monotonic()
+        dataset.epoch = epoch
+        generator.manual_seed(cfg.seed + epoch)
+        model.train()
+        total = 0.0
+        for image, mask in loader:
+            image, mask = image.to(device), mask.to(device)
+            optimizer.zero_grad(set_to_none=True)
+            with torch.autocast(device_type=device.type, enabled=cfg.amp):
+                logits = model(image)
+                loss = segmentation_loss(logits, mask, cfg.loss)
+            if not torch.isfinite(loss):
+                raise FloatingPointError(f"Non-finite training loss at epoch {epoch}")
+            scaler.scale(loss).backward()
+            scaler.step(optimizer)
+            scaler.update()
+            total += loss.item() * len(image)
+        train_loss = total / len(dataset)
+        row = {
+            "epoch": epoch,
+            "train_loss": train_loss,
+            "val_dice_WT": None,
+            "val_dice_TC": None,
+            "val_dice_ET": None,
+            "val_mean_dice": None,
+        }
+        snapshot = {
+            "config": asdict(cfg),
+            "split": split,
+            "epoch": epoch,
+            "model": model.state_dict(),
+        }
+        message = f"epoch {epoch}/{epochs}  train loss {train_loss:.5f}"
+        if epoch == 1 or epoch % cfg.val_every == 0:
+            scores = evaluate(
+                model,
+                data_dir,
+                split["val"],
+                device,
+                patch_size=cfg.patch_size,
+                threshold=cfg.threshold,
+                overlap=cfg.overlap,
+            )
+            summary = summarize(list(scores.values()))
+            for metric in ("dice_WT", "dice_TC", "dice_ET", "mean_dice"):
+                row["val_" + metric] = summary[metric]["mean"]
+            dice = row["val_mean_dice"]
+            message += f"  validation Dice {dice:.5f}"
+            if dice > best:
+                best = dice
+                save_checkpoint(output / "best.pt", {**snapshot, "best_dice": best})
+        history.append(row)
+        save_checkpoint(
+            output / "last.pt",
+            {
+                **snapshot,
+                "optimizer": optimizer.state_dict(),
+                "scaler": scaler.state_dict(),
+                "history": history,
+                "best_dice": best,
+            },
+        )
+        write_csv(output / "history.csv", history)
+        print(f"{message}  ({time.monotonic() - t0:.1f}s)", flush=True)
+    return history
+
+
+def add_training_options(parser):
+    parser.add_argument("--epochs", "--num_epoch", type=int, default=100)
+    parser.add_argument("--batch-size", "--batch_size", type=int, default=1)
+    parser.add_argument("--base-channels", type=int, default=8)
+    parser.add_argument("--lr", type=float, default=1e-4)
+    parser.add_argument("--augment", action="store_true", help="random spatial flips")
+    parser.add_argument(
+        "--patch-size",
+        type=int,
+        nargs=3,
+        metavar=("Z", "Y", "X"),
+        help="random training crops and sliding-window evaluation",
+    )
+    parser.add_argument("--overlap", type=float, default=0.5)
+    parser.add_argument("--threshold", type=float, default=0.5)
+    parser.add_argument("--val-every", type=int, default=1)
+    parser.add_argument("--workers", type=int, default=0)
+    parser.add_argument(
+        "--device", default="auto", help="auto (CUDA or CPU), cpu, cuda, cuda:0 ..."
+    )
+    parser.add_argument("--amp", action="store_true", help="CUDA mixed precision")
+    parser.add_argument(
+        "--split-file", type=Path, help="JSON partition with train, val, optional test"
+    )
+    parser.add_argument("--split-seed", type=int, default=42)
+    parser.add_argument("--val-fraction", type=float, default=0.2)
+    parser.add_argument("--test-fraction", type=float, default=0.0)
+
+
+def split_from_args(args):
+    return make_split(
+        case_ids(args.data_dir),
+        args.split_seed,
+        args.val_fraction,
+        args.test_fraction,
+        args.split_file,
+    )
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data-dir", type=Path, required=True)
+    parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--variant", choices=VARIANTS, default="dual_attention")
+    parser.add_argument("--loss", choices=LOSS_NAMES, default="dice_bce")
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--resume", action="store_true", help="continue this output/last.pt")
+    add_training_options(parser)
+    args, _ = parser.parse_known_args()
+    if args.resume:
+        parser.set_defaults(**json.loads((args.output / "config.json").read_text(encoding="utf-8")))
+        if not args.split_file:
+            parser.set_defaults(split_file=args.output / "split.json")
     args = parser.parse_args()
-    cuda = True if torch.cuda.is_available() else False
-    Tensor = torch.cuda.FloatTensor if cuda else torch.Tensor
-
-    # config
-    model_name = "3dU-net network"
-    num_epoch = int(args.num_epoch[0])
-    num_epoch_decay = int(args.num_epoch_decay)
-    batch_size = int(args.batch_size[0])
-
-    Nx, Ny = 256, 256
-    save_fig = args.savefig
-    save_every = 5
-
-    images, GT = get_data()
-    seg_net = seg_net()
-    # criterion_DICE = DiceLoss()
-    # criterion_DICE = torch.nn.BCELoss()
-    # criterion_DICE = SoftDiceLoss()
-    # criterion_DICE = GeneralizedDiceLoss()
-    criterion_DICE_1 = IoULoss()
-    criterion_DICE_2 = TverskyLoss()
-    criterion_DICE_3 = AsymLoss()
-
-    optimizer = optim.Adam(seg_net.parameters(), lr=float(args.lr[0]), betas=(0.5, 0.999))
-
-    if cuda:
-        seg_net = seg_net.cuda()
-        criterion_DICE_1.cuda()
-        criterion_DICE_2.cuda()
-        criterion_DICE_3.cuda()
-
-    i = 0
-    loss_list = []
-    for epoch in range(num_epoch):
-        t_start = time.time()
-        train_err = 0.
-        accuracy = 0.
-        train_batches = 0
-        mini_batch = 0
-        length = 0
-        for im_1, im_2 in minibatch(images, GT, batch_size):
-
-            im_1 = torch.from_numpy(im_1).type(Tensor)
-            im_2 = torch.from_numpy(im_2).type(Tensor)
-
-            # im_1 = im_1.type(Tensor)
-            SR = seg_net(im_1)
-
-            SR = torch.sigmoid(SR)
-            # SR = SR.contiguous().view(-1)
-            # im_2 = im_2.contiguous().view(-1)
-
-            optimizer.zero_grad()
-            loss_DICE = criterion_DICE_1(SR, im_2) + criterion_DICE_2(SR, im_2) + criterion_DICE_3(SR, im_2)
-
-            loss = loss_DICE
-            loss.backward()
-            optimizer.step()
-            print("the loss of minibatch_{:d} is:\t\t {:.6f}".format(mini_batch, loss))
-            train_err += loss.item()
-            mini_batch += 1
-        t_end = time.time()
-        train_err /= mini_batch
-        loss_list.append(train_err)
-        print("Epoch {}/{}".format(epoch + 1, num_epoch))
-        print(" time: {}s".format(t_end - t_start))
-        print(" training loss:\t\t{:.6f}".format(train_err))
-        if epoch % 1000 == 0:
-            SR_final = SR.cpu()
-            SR_final = SR_final.detach().numpy()
-            SR_name = "./result_3/final_output" + "_" + str(epoch) + ".npy"
-            print(SR_name)
-            np.save(SR_name, SR_final)
-            print("the result is saved")
-
-        if epoch % 1000 == 0:
-            name = model_name + str(epoch) + ".npz"
-            save_dir = r"./model_3/"
-            torch.save(seg_net.state_dict(), join(save_dir, name))
-            print("the model has been saved")
-    np.save("loss.npy", loss_list)
+    cfg = Config(**{key: vars(args)[key] for key in Config.__dataclass_fields__})
+    train(
+        args.data_dir,
+        args.output,
+        split_from_args(args),
+        cfg,
+        args.epochs,
+        args.device,
+        args.workers,
+        args.resume,
+    )
 
 
-
-
-
-
+if __name__ == "__main__":
+    main()
