@@ -28,6 +28,14 @@ the original sum. With Dice + BCE, the attention model ranged from 0.6800
 to 0.9264 across seeds. The small enhancing core accounted for much of that
 variation. Keep both loss and seed fixed when comparing architectures.
 
+## CPU demo preview
+
+![Synthetic FLAIR slice, reference labels, predictions and errors](toy-preview.png)
+
+The [CPU demo](../README.md#quick-start-on-cpu) renders slice 9 of the held-out
+synthetic case `toy_012` using the seed-7 attention model. Blue marks missed
+foreground, orange marks extra foreground and purple marks incorrect subtypes.
+
 ## Reproduce the table
 
 Run from the repository root after [installation](../README.md#quick-start-on-cpu).
