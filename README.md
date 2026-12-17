@@ -20,11 +20,12 @@ four MRI sequences with PyTorch. This repository includes the network,
 NIfTI preprocessing, training, checkpoint selection, sliding-window inference,
 evaluation and a reproducible CPU example.
 
-![Synthetic example comparing the input, reference, prediction and label errors](docs/toy-preview.png)
-
-*Held-out synthetic case `toy_012`, slice 9. The preview shows the FLAIR
-channel, reference labels, predicted labels and pixel errors. Blue marks
-missed foreground, orange marks extra foreground and purple marks a wrong subtype.*
+<p align="center">
+  <a href="docs/figures/figure-1.jpg"><img src="docs/figures/figure-1.jpg" alt="Two encoders extract features at different scales and feed an attention module and a shared decoder."></a>
+</p>
+<p align="center">
+  <em><a href="https://doi.org/10.1109/BIBM49941.2020.9313089">Figure 1 · Multi-scale 3D dual-encoder architecture · Zhu et al., IEEE BIBM 2020, p. 953</a></em>
+</p>
 
 > [!IMPORTANT]
 > The included scores come from **synthetic phantoms**. The original training
@@ -55,7 +56,8 @@ the remaining requirements. Run commands from the repository root.
 The demo creates 20 four-channel 24³ NIfTI volumes and uses a fixed
 [12/4/4 partition](docs/synthetic/split.json). It trains for 35 epochs,
 reloads the best validation checkpoint, evaluates four held-out cases and
-renders the image above. For a quick installation check, run
+renders a [synthetic preview](docs/experiments.md#cpu-demo-preview).
+For a quick installation check, run
 `python demo.py --output runs/smoke --epochs 1`. Use a fresh output folder
 for each run.
 
@@ -94,17 +96,6 @@ view. At each bottleneck voxel, the attention module assigns two weights
 that sum to one. A four-stage decoder combines the weighted features with
 skip connections from the finer encoder.
 
-```mermaid
-flowchart LR
-    X[Four MRI channels] --> F[Full-scale encoder]
-    X --> H[Half-scale encoder]
-    F --> A[Cross-scale attention]
-    H --> A
-    A --> D[3D decoder]
-    F -->|Skip connections| D
-    D --> Y[WT, TC, ET logits]
-```
-
 The original code fixed the batch and bottleneck sizes and applied softmax
 to each single-channel score separately. Both weights were always one.
 The repaired model aligns the scores before normalizing across scales and
@@ -132,6 +123,19 @@ assert probabilities.shape == (1, 3, 32, 32, 32)
 This snippet checks shapes using random weights. The network accepts
 `N,4,Z,Y,X` and emits `N,3,Z,Y,X` logits. WT, TC and ET overlap, so each
 channel uses its own sigmoid.
+
+### Segmentation comparison from the paper
+
+<p align="center">
+  <a href="docs/figures/figure-7.webp"><img src="docs/figures/figure-7.webp" alt="Three rows of MR slices with reference tumor masks and the predictions of five segmentation networks."></a>
+</p>
+<p align="center">
+  <em><a href="https://doi.org/10.1109/BIBM49941.2020.9313089">Figure 7 · Segmentation comparison panels · Zhu et al., IEEE BIBM 2020, p. 957</a></em>
+</p>
+
+From left to right, the columns show the input MRI, ground truth, 3D-UNet,
+3D-VNet, Attention-UNet, PRUNet and the proposed dual encoder. These panels
+show the published results. The [CPU demo](#quick-start-on-cpu) uses synthetic data.
 
 ## Prepare BraTS 2020
 

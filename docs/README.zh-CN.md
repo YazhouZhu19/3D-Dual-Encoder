@@ -6,13 +6,16 @@
 
 **第一次使用**可直接运行 [CPU 示例](#cpu-示例)，无需下载患者数据或预训练权重。已有 BraTS 2020 数据可从[数据准备](#数据准备)开始，已有旧版文件可查看[旧数据与权重迁移](#旧数据与权重迁移)。
 
+<p align="center">
+  <a href="figures/figure-1.jpg"><img src="figures/figure-1.jpg" alt="两个编码器提取不同尺度的特征，经过注意力模块融合后送入解码器。"></a>
+</p>
+<p align="center">
+  <em><a href="https://doi.org/10.1109/BIBM49941.2020.9313089">论文图 1 · 多尺度三维双编码器网络结构 · Zhu 等，IEEE BIBM 2020，第 953 页</a></em>
+</p>
+
 > **验证范围**
 >
-> 本仓库提供合成数据上的训练、评估和消融实验。真实 BraTS 数据训练和 CUDA 运行尚未验证。论文原始权重与精确病例划分未随公开代码提供。默认注意力机制根据公开层结构重建，无法确认与论文训练版本完全一致。以下结果仅用于检查研究流程。
-
-![合成病例 toy_012 的 FLAIR 切片、参考标注、预测和误差](toy-preview.png)
-
-上图取自合成测试病例 `toy_012`。蓝色表示漏检，橙红色表示误检，紫色表示肿瘤亚型分类错误。右上角显示预处理后的切片索引和尺寸。
+> 本仓库提供合成数据上的训练、评估和消融实验。真实 BraTS 数据训练和 CUDA 运行尚未验证。论文原始权重与精确病例划分未随公开代码提供。默认注意力机制根据公开层结构重建，无法确认与论文训练版本完全一致。合成实验的指标仅用于检查研究流程。
 
 ## 安装
 
@@ -39,7 +42,7 @@ python demo.py --output runs/quickstart
 | 运行后查看 | 内容 |
 | --- | --- |
 | `runs/quickstart/data/prepared/` | 预处理后的合成数据，可用于单独测试推理和可视化 |
-| `runs/quickstart/preview.png` | 标注、预测与误差对照图 |
+| `runs/quickstart/preview.png` | [合成病例的标注、预测与误差对照图](experiments.md#cpu-demo-preview) |
 | `runs/quickstart/model/best.pt` | 按验证集平均 Dice 选出的模型 |
 | `runs/quickstart/test/summary.json` | 测试集指标、有效病例数与推理参数 |
 
@@ -81,6 +84,17 @@ python check_result.py --data-dir runs/toy/prepared --predictions runs/demo/test
 | 网络、损失与训练 | [model.py](../model.py)、[loss.py](../loss.py)、[main.py](../main.py) |
 | 推理与指标 | [test.py](../test.py)、[evaluation.py](../evaluation.py)、[inference.py](../inference.py)、[metrics.py](../metrics.py) |
 | 可视化与消融 | [check_result.py](../check_result.py)、[experiments.py](../experiments.py) |
+
+### 论文中的分割结果对比
+
+<p align="center">
+  <a href="figures/figure-7.webp"><img src="figures/figure-7.webp" alt="三行 MRI 切片及其参考标注和五种网络的分割结果。"></a>
+</p>
+<p align="center">
+  <em><a href="https://doi.org/10.1109/BIBM49941.2020.9313089">论文图 7 · 分割结果对比面板 · Zhu 等，IEEE BIBM 2020，第 957 页</a></em>
+</p>
+
+从左到右依次为输入 MRI、参考标注、3D-UNet、3D-VNet、Attention-UNet、PRUNet 和论文提出的双编码器网络。图中展示的是论文发表时的结果。本仓库的 [CPU 示例](#cpu-示例)使用合成数据。
 
 ## 数据准备
 
