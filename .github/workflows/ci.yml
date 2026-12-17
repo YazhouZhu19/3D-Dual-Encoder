@@ -47,3 +47,9 @@ jobs:
           python test.py --data-dir runs/ci/prepared --checkpoint runs/model/best.pt --output runs/eval --subset test
           case_id=$(python -c "import json; print(json.load(open('runs/model/split.json'))['test'][0])")
           python check_result.py --data-dir runs/ci/prepared --predictions runs/eval --case-id "$case_id" --output runs/preview.png
+      - name: Check the README demo
+        run: |
+          python demo.py --output runs/quickstart --epochs 1
+          test -s runs/quickstart/preview.png
+          test -s runs/quickstart/test/summary.json
+          test -s runs/quickstart/test/nifti/toy_012.nii.gz

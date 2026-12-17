@@ -16,7 +16,7 @@ import main
 from data import labels_to_regions, preprocess
 from dataset import TrainDataset, case_ids, load_case, make_split, validate_split
 from evaluation import run_evaluation
-from inference import predict
+from inference import evaluate, predict
 from metrics import score_regions, summarize
 from model import seg_net
 from synthetic import generate
@@ -147,6 +147,49 @@ class PipelineTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             main.train(self.data, resumed, self.split, self.cfg, 3, "cpu")
 
+    def test_resume_retries_interrupted_first_epoch(self):
+        run = self.work / "interrupted"
+        with (
+            patch("main.evaluate", side_effect=KeyboardInterrupt),
+            self.assertRaises(KeyboardInterrupt),
+        ):
+            main.train(self.data, run, self.split, self.cfg, 1, "cpu")
+        self.assertFalse((run / "last.pt").exists())
+        with self.assertRaisesRegex(ValueError, "changed"):
+            main.train(self.data, run, self.split, main.Config(), 1, "cpu", resume=True)
+        other_split = make_split(self.ids, seed=1)
+        with self.assertRaisesRegex(ValueError, "changed"):
+            main.train(self.data, run, other_split, self.cfg, 1, "cpu", resume=True)
+        args = [
+            "main.py",
+            "--data-dir",
+            str(self.data),
+            "--output",
+            str(run),
+            "--epochs",
+            "1",
+            "--device",
+            "cpu",
+            "--resume",
+        ]
+        with patch("sys.argv", args):
+            main.main()
+        expected = main.train(self.data, self.work / "baseline", self.split, self.cfg, 1, "cpu")
+        checkpoint = torch.load(run / "last.pt", map_location="cpu", weights_only=True)
+        self.assertEqual(checkpoint["history"], expected)
+
+    def test_missing_last_checkpoint_does_not_overwrite_existing_results(self):
+        run = self.work / "incomplete"
+        run.mkdir()
+        main.write_json(run / "config.json", vars(self.cfg))
+        main.write_json(run / "split.json", self.split)
+        history = run / "history.csv"
+        history.write_bytes(b"prior results")
+        with self.assertRaisesRegex(FileExistsError, "unexpected artifacts"):
+            main.train(self.data, run, self.split, self.cfg, 1, "cpu", resume=True)
+        self.assertEqual(history.read_bytes(), b"prior results")
+        self.assertFalse((run / "last.pt").exists())
+
     def test_best_checkpoint_labeled_and_unlabeled_inference(self):
         run = self.work / "train"
         history = main.train(self.data, run, self.split, self.cfg, 2, "cpu")
@@ -200,15 +243,45 @@ class PipelineTests(unittest.TestCase):
             "1",
             "--metrics-only",
         ]
-        with patch("sys.argv", args):
+
+        # Simulate an interruption after one completed arm but before the
+        # second arm has any saved weights. The first report should be reused.
+        def interrupt_second_arm(model, *args, **kwargs):
+            if model.variant == "legacy":
+                raise KeyboardInterrupt
+            return evaluate(model, *args, **kwargs)
+
+        with (
+            patch("sys.argv", args),
+            patch("main.evaluate", side_effect=interrupt_second_arm),
+            self.assertRaises(KeyboardInterrupt),
+        ):
             experiments.main()
+        self.assertTrue((suite / "single/seed-5/test/cases.csv").is_file())
+        self.assertFalse((suite / "legacy_original/seed-5/last.pt").exists())
+        with (
+            patch("sys.argv", args + ["--resume"]),
+            patch("experiments.train", wraps=main.train) as train,
+        ):
+            experiments.main()
+            train.assert_called_once()
         original = (suite / "results.csv").read_bytes()
         self.assertEqual(len(original.splitlines()), 3)
         self.assertFalse((suite / "single/seed-5/test/labels").exists())
+        merged = (suite / "cases.csv").read_bytes()
+        expected = []
+        for arm in ("single", "legacy_original"):
+            with (suite / arm / "seed-5/test/cases.csv").open(encoding="utf-8") as stream:
+                expected.extend({"arm": arm, "seed": "5", **row} for row in csv.DictReader(stream))
+        with (suite / "cases.csv").open(encoding="utf-8") as stream:
+            reader = csv.DictReader(stream)
+            self.assertEqual(reader.fieldnames[:3], ["arm", "seed", "case_id"])
+            self.assertEqual(list(reader), expected)
         with patch("sys.argv", args + ["--resume"]), patch("experiments.train") as train:
             experiments.main()
             train.assert_not_called()
         self.assertEqual(original, (suite / "results.csv").read_bytes())
+        self.assertEqual(merged, (suite / "cases.csv").read_bytes())
 
     def test_bare_legacy_state_dict(self):
         path = self.work / "legacy.npz"

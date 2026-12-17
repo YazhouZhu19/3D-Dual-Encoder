@@ -1,6 +1,7 @@
 """Run controlled architecture and loss ablations on a single subject split."""
 
 import argparse
+import csv
 import json
 from pathlib import Path
 
@@ -42,6 +43,9 @@ def run_suite(args):
     }
     if args.resume:
         saved = json.loads((output / "settings.json").read_text(encoding="utf-8"))
+        # The initial runner always exported volumes and computed HD95.
+        saved.setdefault("metrics_only", False)
+        saved.setdefault("hd95", True)
         saved_split = json.loads((output / "split.json").read_text(encoding="utf-8"))
         if saved != settings or saved_split != split:
             raise ValueError("Suite settings or partition changed since the previous run")
@@ -50,7 +54,7 @@ def run_suite(args):
             raise FileExistsError("Choose a new output directory or resume the existing suite")
         write_json(output / "split.json", split)
         write_json(output / "settings.json", settings)
-    rows, aggregate = [], {}
+    rows, cases, aggregate = [], [], {}
     for arm in args.arms:
         variant, loss = ARMS[arm]
         by_seed = []
@@ -71,7 +75,7 @@ def run_suite(args):
                     args.epochs,
                     args.device,
                     args.workers,
-                    resume=bool(history),
+                    resume=args.resume and folder.exists() and any(folder.iterdir()),
                 )
             report_path = folder / "test" / "summary.json"
             if args.resume and report_path.is_file():
@@ -106,6 +110,9 @@ def run_suite(args):
                 }
             )
             write_csv(output / "results.csv", rows)
+            with (folder / "test" / "cases.csv").open(encoding="utf-8", newline="") as stream:
+                cases.extend({"arm": arm, "seed": seed, **row} for row in csv.DictReader(stream))
+            write_csv(output / "cases.csv", cases)
         aggregate[arm] = summarize(by_seed)
         write_json(output / "aggregate.json", aggregate)
         print(f"{arm} test Dice across seeds: {aggregate[arm]['mean_dice']['mean']:.5f}")

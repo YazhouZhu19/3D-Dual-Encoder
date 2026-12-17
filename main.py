@@ -78,6 +78,19 @@ def load_model(checkpoint, device):
     return model.to(device).eval(), cfg, state.get("split"), state.get("epoch")
 
 
+def _check_interrupted_start(output, cfg, split):
+    """An interrupted first epoch may leave just the initial run metadata."""
+    allowed = {"config.json", "split.json", "run.json"}
+    if any(p.name not in allowed or p.is_symlink() or not p.is_file() for p in output.iterdir()):
+        raise FileExistsError(
+            f"No last.pt and unexpected artifacts in {output}. Choose a new run directory"
+        )
+    saved_cfg = json.loads((output / "config.json").read_text(encoding="utf-8"))
+    saved_split = json.loads((output / "split.json").read_text(encoding="utf-8"))
+    if saved_cfg != asdict(cfg) or saved_split != split:
+        raise ValueError("Training settings or partition changed since the interrupted start")
+
+
 def train(data_dir, output, split, cfg, epochs, device="auto", workers=0, resume=False):
     """Train through the requested total epoch. The test subset is never scored here."""
     output = Path(output)
@@ -90,6 +103,10 @@ def train(data_dir, output, split, cfg, epochs, device="auto", workers=0, resume
     output.mkdir(parents=True, exist_ok=True)
     if not resume and any(output.iterdir()):
         raise FileExistsError(f"Use --resume or a new run directory, {output} is not empty")
+    if resume and not (output / "last.pt").exists():
+        _check_interrupted_start(output, cfg, split)
+        print("No checkpoint saved yet. Restarting epoch 1.", flush=True)
+        resume = False
     torch.manual_seed(cfg.seed)
     torch.backends.cudnn.benchmark = False
     torch.backends.cudnn.deterministic = True
@@ -253,7 +270,9 @@ def main():
     parser.add_argument("--variant", choices=VARIANTS, default="dual_attention")
     parser.add_argument("--loss", choices=LOSS_NAMES, default="dice_bce")
     parser.add_argument("--seed", type=int, default=42)
-    parser.add_argument("--resume", action="store_true", help="continue this output/last.pt")
+    parser.add_argument(
+        "--resume", action="store_true", help="continue last.pt or retry an interrupted first epoch"
+    )
     add_training_options(parser)
     args, _ = parser.parse_known_args()
     if args.resume:
