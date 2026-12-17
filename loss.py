@@ -1,133 +1,118 @@
+"""Training objectives for the overlapping WT, TC and ET regions."""
+
 import torch
-import torch.nn.functional as F
-from torch import nn as nn
-from torch.autograd import Variable
-from torch.nn import MSELoss, SmoothL1Loss, L1Loss
+from torch import nn
+from torch.nn import functional as F
+
+from ND_Crossentropy import flatten
+from dice_loss import AsymLoss, IoULoss, SoftDiceLoss, TverskyLoss, get_tp_fp_fn
 
 
-def flatten(tensor):
-    """Flattens a given tensor such that the channel axis is first.
-    The shapes are transformed as follows:
-       (N, C, D, H, W) -> (C, N * D * H * W)
+LOSS_NAMES = ("dice_bce", "original", "dice", "bce", "focal", "tversky", "iou", "asym")
 
+
+def segmentation_loss(logits, target, name="dice_bce"):
+    """Return a scalar loss on raw N,3,D,H,W logits and matching binary masks.
+
+    The three channels can overlap, so each has an independent sigmoid.
+    Overlap losses use smoothing 1 and average over samples and regions.
+    dice_bce adds mean binary cross entropy to soft Dice loss. original
+    reproduces the sum of three losses used in the initial training script.
     """
-    # number of channels
+    if name not in LOSS_NAMES:
+        raise ValueError(f"Unknown loss {name!r}. Choose from {LOSS_NAMES}")
+    if logits.ndim != 5 or logits.size(1) != 3 or logits.shape != target.shape:
+        raise ValueError("Expected logits and target with matching shape N,3,D,H,W")
+    if not logits.is_floating_point() or logits.numel() == 0:
+        raise ValueError("Expected non-empty floating point logits")
+    if logits.dtype in (torch.float16, torch.bfloat16):
+        logits = logits.float()
+    target = target.to(logits)
+    if name == "bce":
+        return F.binary_cross_entropy_with_logits(logits, target)
+    if name == "focal":
+        bce = F.binary_cross_entropy_with_logits(logits, target, reduction="none")
+        # For binary masks, 1 - exp(-BCE) is the probability of an error.
+        return (torch.expm1(-bce).square() * bce).mean()
 
-    C = tensor.size(1)
-    # new axis order
-    axis_order = (1, 0) + tuple(range(2, tensor.dim()))
-    # Transpose: (N, C, D, H, W) -> (C, N, D, H, W)
-    transposed = tensor.permute(axis_order)
-    # Flatten: (C, N, D, H, W) -> (C, N * D * H * W)
-    return transposed.contiguous().view(C, -1)
+    probability = logits.sigmoid()
+    if name in ("dice", "dice_bce"):
+        loss = SoftDiceLoss()(probability, target)
+        if name == "dice_bce":
+            loss = loss + F.binary_cross_entropy_with_logits(logits, target)
+        return loss
+    if name == "original":
+        # Share three full-volume reductions between all three criteria.
+        counts = get_tp_fp_fn(probability, target)
+        return sum(
+            1 - criterion.score(*counts).mean()
+            for criterion in (IoULoss(), TverskyLoss(), AsymLoss())
+        )
+    criterion = {"iou": IoULoss, "tversky": TverskyLoss, "asym": AsymLoss}[name]
+    return criterion()(probability, target)
 
 
 def compute_per_channel_dice(input, target, epsilon=1e-6, weight=None):
-    """
-    Computes DiceCoefficient as defined in https://arxiv.org/abs/1606.04797 given  a multi channel input and target.
-    Assumes the input is a normalized probability, e.g. a result of Sigmoid or Softmax function.
-
-    Args:
-         input (torch.Tensor): NxCxSpatial input tensor
-         target (torch.Tensor): NxCxSpatial target tensor
-         epsilon (float): prevents division by zero
-         weight (torch.Tensor): Cx1 tensor of weight per channel/class
-    """
-
-    # input and target shapes must match
-    assert input.size() == target.size(), "'input' and 'target' must have the same shape"
-
-    input = flatten(input)
-    target = flatten(target)
-    target = target.float()
-
-    # compute per channel Dice Coefficient
-    intersect = (input * target).sum(-1)
+    """Squared-denominator Dice per channel across the batch (V-Net)."""
+    if input.shape != target.shape:
+        raise ValueError("Input and target shapes must match")
+    if input.dtype in (torch.float16, torch.bfloat16):
+        input = input.float()
+    probabilities = flatten(input)
+    target = flatten(target).to(probabilities)
+    numerator = 2 * (probabilities * target).sum(-1)
+    denominator = probabilities.square().sum(-1) + target.square().sum(-1)
+    dice = torch.where(denominator == 0, 1.0, numerator / denominator.clamp_min(epsilon))
     if weight is not None:
-        intersect = weight * intersect
-
-    # here we can use standard dice (input + target).sum(-1) or extension (see V-Net) (input^2 + target^2).sum(-1)
-    denominator = (input * input).sum(-1) + (target * target).sum(-1)
-    return 2 * (intersect / denominator.clamp(min=epsilon))
+        if weight.numel() != probabilities.size(0):
+            raise ValueError("Expected one weight per channel")
+        dice = dice * weight.reshape(-1).to(dice)
+    return dice
 
 
 class _AbstractDiceLoss(nn.Module):
-    """
-    Base class for different implementations of Dice loss.
-    """
+    """Legacy logit-based Dice losses with optional softmax normalization."""
 
     def __init__(self, weight=None, sigmoid_normalization=True):
-        super(_AbstractDiceLoss, self).__init__()
-        self.register_buffer('weight', weight)
-        # The output from the network during training is assumed to be un-normalized probabilities and we would
-        # like to normalize the logits. Since Dice (or soft Dice in this case) is usually used for binary data,
-        # normalizing the channels with Sigmoid is the default choice even for multi-class segmentation problems.
-        # However if one would like to apply Softmax in order to get the proper probability distribution from the
-        # output, just specify sigmoid_normalization=False.
-
-        if sigmoid_normalization:
-            self.normalization = nn.Sigmoid()
-        else:
-            self.normalization = nn.Softmax(dim=1)
+        super().__init__()
+        self.register_buffer("weight", weight)
+        self.normalization = nn.Sigmoid() if sigmoid_normalization else nn.Softmax(dim=1)
 
     def dice(self, input, target, weight):
-        # actual Dice score computation; to be implemented by the subclass
         raise NotImplementedError
 
     def forward(self, input, target):
-        # get probabilities from logits
-        input = self.normalization(input)
-
-        # compute per channel Dice coefficient
-        per_channel_dice = self.dice(input, target, weight=self.weight)
-
-        # average Dice score across all channels/classes
-        return 1. - torch.mean(per_channel_dice)
+        if input.dtype in (torch.float16, torch.bfloat16):
+            input = input.float()
+        return 1 - self.dice(self.normalization(input), target, self.weight).mean()
 
 
 class DiceLoss(_AbstractDiceLoss):
-    """Computes Dice Loss according to https://arxiv.org/abs/1606.04797.
-    For multi-class segmentation `weight` parameter can be used to assign different weights per class.
-    """
-
-    def __init__(self, weight=None, sigmoid_normalization=True):
-        super().__init__(weight, sigmoid_normalization)
+    """Legacy Dice loss, https://arxiv.org/abs/1606.04797"""
 
     def dice(self, input, target, weight):
-        return compute_per_channel_dice(input, target, weight=self.weight)
+        return compute_per_channel_dice(input, target, weight=weight)
 
 
 class GeneralizedDiceLoss(_AbstractDiceLoss):
-    """Computes Generalized Dice Loss (GDL) as described in https://arxiv.org/pdf/1707.03237.pdf.
-    """
+    """Inverse-volume weighted Dice, https://arxiv.org/abs/1707.03237"""
 
     def __init__(self, sigmoid_normalization=True, epsilon=1e-6):
-        super().__init__(weight=None, sigmoid_normalization=sigmoid_normalization)
+        super().__init__(sigmoid_normalization=sigmoid_normalization)
         self.epsilon = epsilon
 
     def dice(self, input, target, weight):
-        assert input.size() == target.size(), "'input' and 'target' must have the same shape"
+        if input.shape != target.shape:
+            raise ValueError("Input and target shapes must match")
+        probabilities = flatten(input)
+        target = flatten(target).to(probabilities)
+        if probabilities.size(0) == 1:
+            probabilities = torch.cat((probabilities, 1 - probabilities))
+            target = torch.cat((target, 1 - target))
 
-        input = flatten(input)
-        target = flatten(target)
-        target = target.float()
-
-        if input.size(0) == 1:
-            # for GDL to make sense we need at least 2 channels (see https://arxiv.org/pdf/1707.03237.pdf)
-            # put foreground and background voxels in separate channels
-            input = torch.cat((input, 1 - input), dim=0)
-            target = torch.cat((target, 1 - target), dim=0)
-
-        # GDL weighting: the contribution of each label is corrected by the inverse of its volume
-        w_l = target.sum(-1)
-        w_l = 1 / (w_l * w_l).clamp(min=self.epsilon)
-        w_l.requires_grad = False
-
-        intersect = (input * target).sum(-1)
-        intersect = intersect * w_l
-
-        denominator = (input + target).sum(-1)
-        denominator = (denominator * w_l).clamp(min=self.epsilon)
-
-        return 2 * (intersect.sum() / denominator.sum())
-
+        weights = target.sum(-1).clamp_min(1).square().reciprocal()
+        # Keep the denominator above epsilon even for large 3-D masks.
+        weights = weights / weights.max()
+        intersection = ((probabilities * target).sum(-1) * weights).sum()
+        total = ((probabilities + target).sum(-1) * weights).sum()
+        return torch.where(total == 0, 1.0, 2 * intersection / total.clamp_min(self.epsilon))

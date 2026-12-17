@@ -1,220 +1,108 @@
-"""
-CrossentropyND and TopKLoss are from: https://github.com/MIC-DKFZ/nnUNet/blob/master/nnunet/training/loss_functions/ND_Crossentropy.py
+"""Cross-entropy losses for mutually exclusive classes.
+
+CrossentropyND and TopKLoss were adapted from nnU-Net:
+https://github.com/MIC-DKFZ/nnUNet/blob/master/nnunet/training/loss_functions/ND_Crossentropy.py
 """
 
-import torch
-import torch.nn.functional as F
-from scipy.ndimage import distance_transform_edt
 import numpy as np
+import torch
+from scipy.ndimage import distance_transform_edt
+from torch import nn
+from torch.nn import functional as F
 
 
-class CrossentropyND(torch.nn.CrossEntropyLoss):
-    """
-    Network has to have NO NONLINEARITY!
-    """
+def class_indices(logits, target):
+    """Accept either N,*spatial or N,1,*spatial label maps."""
+    if target.ndim == logits.ndim and target.size(1) == 1:
+        target = target.squeeze(1)
+    if target.shape != (logits.size(0), *logits.shape[2:]):
+        raise ValueError("Expected one class index per voxel")
+    return target.to(device=logits.device, dtype=torch.long)
+
+
+def flatten(tensor):
+    """Move channels first and flatten batch and spatial axes."""
+    return tensor.movedim(1, 0).reshape(tensor.size(1), -1)
+
+
+class CrossentropyND(nn.CrossEntropyLoss):
+    """Cross entropy on raw logits, retaining the legacy flat 'none' output."""
+
     def forward(self, inp, target):
-        target = target.long()
-        num_classes = inp.size()[1]
+        labels = class_indices(inp, target)
+        return super().forward(inp.movedim(1, -1).reshape(-1, inp.size(1)), labels.reshape(-1))
 
-        i0 = 1
-        i1 = 2
-
-        while i1 < len(inp.shape): # this is ugly but torch only allows to transpose two axes at once
-            inp = inp.transpose(i0, i1)
-            i0 += 1
-            i1 += 1
-
-        inp = inp.contiguous()
-        inp = inp.view(-1, num_classes)
-
-        target = target.view(-1,)
-
-        return super(CrossentropyND, self).forward(inp, target)
 
 class TopKLoss(CrossentropyND):
-    """
-    Network has to have NO LINEARITY!
-    """
+    """Mean cross entropy on the hardest k percent of labelled voxels."""
+
     def __init__(self, weight=None, ignore_index=-100, k=10):
+        if not 0 < k <= 100:
+            raise ValueError("k must be in (0, 100]")
+        super().__init__(weight=weight, ignore_index=ignore_index, reduction="none")
         self.k = k
-        super(TopKLoss, self).__init__(weight, False, ignore_index, reduce=False)
 
     def forward(self, inp, target):
-        target = target[:, 0].long()
-        res = super(TopKLoss, self).forward(inp, target)
-        num_voxels = np.prod(res.shape)
-        res, _ = torch.topk(res.view((-1, )), int(num_voxels * self.k / 100), sorted=False)
-        return res.mean()
+        values = super().forward(inp, target)
+        values = values[target.to(inp.device).reshape(-1) != self.ignore_index]
+        if values.numel() == 0:
+            return values.sum()
+        count = max(1, int(values.numel() * self.k / 100))
+        return values.topk(count, sorted=False).values.mean()
 
 
-class WeightedCrossEntropyLoss(torch.nn.CrossEntropyLoss):
-    """
-    Network has to have NO NONLINEARITY!
-    """
-    def __init__(self, weight=None):
-        super(WeightedCrossEntropyLoss, self).__init__()
-        self.weight = weight
+class WeightedCrossEntropyLoss(CrossentropyND):
+    """Cross entropy with optional per-class weights registered as a buffer."""
 
-    def forward(self, inp, target):
-        target = target.long()
-        num_classes = inp.size()[1]
 
-        i0 = 1
-        i1 = 2
+class WeightedCrossEntropyLossV2(nn.Module):
+    """Estimate inverse class odds from predictions, with gradients stopped.
 
-        while i1 < len(inp.shape): # this is ugly but torch only allows to transpose two axes at once
-            inp = inp.transpose(i0, i1)
-            i0 += 1
-            i1 += 1
-
-        inp = inp.contiguous()
-        inp = inp.view(-1, num_classes)
-
-        target = target.view(-1,)
-        wce_loss = torch.nn.CrossEntropyLoss(weight=self.weight)
-
-        return wce_loss(inp, target)
-
-class WeightedCrossEntropyLossV2(torch.nn.Module):
-    """
-    WeightedCrossEntropyLoss (WCE) as described in https://arxiv.org/pdf/1707.03237.pdf
-    Network has to have NO LINEARITY!
-    copy from: https://github.com/wolny/pytorch-3dunet/blob/6e5a24b6438f8c631289c10638a17dea14d42051/unet3d/losses.py#L121
+    Adapted from https://github.com/wolny/pytorch-3dunet/blob/6e5a24b6438f8c631289c10638a17dea14d42051/unet3d/losses.py#L121
     """
 
     def forward(self, net_output, gt):
-        # compute weight
-        # shp_x = net_output.shape
-        # shp_y = gt.shape
-        # print(shp_x, shp_y)
-        # with torch.no_grad():
-        #     if len(shp_x) != len(shp_y):
-        #         gt = gt.view((shp_y[0], 1, *shp_y[1:]))
+        target = class_indices(net_output, gt)
+        with torch.no_grad():
+            probabilities = flatten(net_output.softmax(1))
+            frequency = probabilities.mean(1)
+            eps = torch.finfo(frequency.dtype).eps
+            weights = (1 - frequency).clamp_min(eps) / frequency.clamp_min(eps)
+        return F.cross_entropy(net_output, target, weight=weights)
 
-        #     if all([i == j for i, j in zip(net_output.shape, gt.shape)]):
-        #         # if this is the case then gt is probably already a one hot encoding
-        #         y_onehot = gt
-        #     else:
-        #         gt = gt.long()
-        #         y_onehot = torch.zeros(shp_x)
-        #         if net_output.device.type == "cuda":
-        #             y_onehot = y_onehot.cuda(net_output.device.index)
-        #         y_onehot.scatter_(1, gt, 1)
-        # y_onehot = y_onehot.transpose(0,1).contiguous()
-        # class_weights = (torch.einsum("cbxyz->c", y_onehot).type(torch.float32) + 1e-10)/torch.numel(y_onehot)
-        # print('class_weights', class_weights)
-        # class_weights = class_weights.view(-1)
-        class_weights = torch.cuda.FloatTensor([0.2,0.8])
-        gt = gt.long()
-        num_classes = net_output.size()[1]
-        # class_weights = self._class_weights(inp)
-
-        i0 = 1
-        i1 = 2
-
-        while i1 < len(net_output.shape): # this is ugly but torch only allows to transpose two axes at once
-            net_output = net_output.transpose(i0, i1)
-            i0 += 1
-            i1 += 1
-
-        net_output = net_output.contiguous()
-        net_output = net_output.view(-1, num_classes) #shape=(vox_num, class_num)
-
-        gt = gt.view(-1,)
-        # print('*'*20)
-        return F.cross_entropy(net_output, gt) # , weight=class_weights
-
-    # @staticmethod
-    # def _class_weights(input):
-    #     # normalize the input first
-    #     input = F.softmax(input, _stacklevel=5)
-    #     flattened = flatten(input)
-    #     nominator = (1. - flattened).sum(-1)
-    #     denominator = flattened.sum(-1)
-    #     class_weights = Variable(nominator / denominator, requires_grad=False)
-    #     return class_weights
-
-def flatten(tensor):
-    """Flattens a given tensor such that the channel axis is first.
-    The shapes are transformed as follows:
-       (N, C, D, H, W) -> (C, N * D * H * W)
-    """
-    C = tensor.size(1)
-    # new axis order
-    axis_order = (1, 0) + tuple(range(2, tensor.dim()))
-    # Transpose: (N, C, D, H, W) -> (C, N, D, H, W)
-    transposed = tensor.permute(axis_order)
-    # Flatten: (C, N, D, H, W) -> (C, N * D * H * W)
-    transposed = transposed.contiguous()
-    return transposed.view(C, -1)
 
 def compute_edts_forPenalizedLoss(GT):
-    """
-    GT.shape = (batch_size, x,y,z)
-    only for binary segmentation
-    """
-    GT = np.squeeze(GT)
-    res = np.zeros(GT.shape)
-    for i in range(GT.shape[0]):
-        posmask = GT[i]
-        negmask = ~posmask
-        pos_edt = distance_transform_edt(posmask)
-        pos_edt = (np.max(pos_edt)-pos_edt)*posmask 
-        neg_edt =  distance_transform_edt(negmask)
-        neg_edt = (np.max(neg_edt)-neg_edt)*negmask        
-        res[i] = pos_edt/np.max(pos_edt) + neg_edt/np.max(neg_edt)
-    return res
+    """Binary boundary penalty per sample, with shape N,*spatial.
 
-class DisPenalizedCE(torch.nn.Module):
+    An empty or full mask has no interior boundary. A uniform distance on
+    one side of a boundary gives every voxel on that side the same penalty.
     """
-    Only for binary 3D segmentation
+    masks = np.asarray(GT, dtype=bool)
+    result = np.zeros(masks.shape, dtype=np.float32)
+    for i, mask in enumerate(masks):
+        if not mask.any() or mask.all():
+            continue
+        for region in (mask, ~mask):
+            distances = distance_transform_edt(region)[region]
+            penalty = distances.max() - distances
+            scale = penalty.max()
+            result[i][region] = penalty / scale if scale > 0 else 1.0
+    return result
 
-    Network has to have NO NONLINEARITY!
-    """
+
+class DisPenalizedCE(nn.Module):
+    """Cross entropy with higher weights near binary segmentation boundaries."""
 
     def forward(self, inp, target):
-        # print(inp.shape, target.shape) # (batch, 2, xyz), (batch, 2, xyz)
-        # compute distance map of ground truth
-        with torch.no_grad():
-            dist = compute_edts_forPenalizedLoss(target.cpu().numpy()>0.5) + 1.0
-        
-        dist = torch.from_numpy(dist)
-        if dist.device != inp.device:
-            dist = dist.to(inp.device).type(torch.float32)
-        dist = dist.view(-1,)
-
-        target = target.long()
-        num_classes = inp.size()[1]
-
-        i0 = 1
-        i1 = 2
-
-        while i1 < len(inp.shape): # this is ugly but torch only allows to transpose two axes at once
-            inp = inp.transpose(i0, i1)
-            i0 += 1
-            i1 += 1
-
-        inp = inp.contiguous()
-        inp = inp.view(-1, num_classes)
-        log_sm = torch.nn.LogSoftmax(dim=1)
-        inp_logs = log_sm(inp)
-
-        target = target.view(-1,)
-        # loss = nll_loss(inp_logs, target)
-        loss = -inp_logs[range(target.shape[0]), target]
-        # print(loss.type(), dist.type())
-        weighted_loss = loss*dist
-
-        return loss.mean()
+        if inp.size(1) != 2:
+            raise ValueError("DisPenalizedCE requires two classes")
+        if target.shape == inp.shape:
+            target = target[:, 1]
+        labels = class_indices(inp, target)
+        distance = compute_edts_forPenalizedLoss(labels.cpu().numpy())
+        loss = F.cross_entropy(inp, labels, reduction="none")
+        return (loss * (1 + torch.as_tensor(distance, device=inp.device))).mean()
 
 
 def nll_loss(input, target):
-    """
-    customized nll loss
-    source: https://medium.com/@zhang_yang/understanding-cross-entropy-
-    implementation-in-pytorch-softmax-log-softmax-nll-cross-entropy-416a2b200e34
-    """
-    loss = -input[range(target.shape[0]), target]
-    return loss.mean()
-
-
+    return F.nll_loss(input, class_indices(input, target))

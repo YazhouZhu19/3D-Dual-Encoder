@@ -1,69 +1,52 @@
-import torch
-import torch.nn as nn
+"""Lovász-Softmax loss on 2-D or 3-D probability maps.
 
-#from torch.autograd import Function
-# copy from: https://github.com/Hsuxu/Loss_ToolBox-PyTorch/blob/master/LovaszSoftmax/lovasz_loss.py
+Adapted from https://github.com/Hsuxu/Loss_ToolBox-PyTorch/blob/master/LovaszSoftmax/lovasz_loss.py
+"""
+
+import torch
+from torch import nn
+
+from ND_Crossentropy import class_indices
+
 
 def lovasz_grad(gt_sorted):
-    """
-    Computes gradient of the Lovasz extension w.r.t sorted errors
-    See Alg. 1 in paper
-    """
-    p = len(gt_sorted)
-    gts = gt_sorted.sum()
-    intersection = gts - gt_sorted.float().cumsum(0)
-    union = gts + (1 - gt_sorted).float().cumsum(0)
-    jaccard = 1. - intersection / union
-    if p > 1:  # cover 1-pixel case
-        jaccard[1:p] = jaccard[1:p] - jaccard[0:-1]
-    return jaccard
+    """Gradient of the Lovász extension with respect to sorted errors."""
+    if not gt_sorted.is_floating_point() or gt_sorted.dtype in (torch.float16, torch.bfloat16):
+        gt_sorted = gt_sorted.float()
+    positives = gt_sorted.sum()
+    intersection = positives - gt_sorted.cumsum(0)
+    union = positives + (1 - gt_sorted).cumsum(0)
+    jaccard = 1 - intersection / union
+    return torch.cat((jaccard[:1], jaccard[1:] - jaccard[:-1]))
 
 
 class LovaszSoftmax(nn.Module):
-    def __init__(self, reduction='mean'):
-        super(LovaszSoftmax, self).__init__()
+    """Use foreground probabilities for binary input with one channel."""
+
+    def __init__(self, reduction="mean"):
+        super().__init__()
+        if reduction not in ("none", "sum", "mean"):
+            raise ValueError("Expected reduction 'none', 'sum' or 'mean'")
         self.reduction = reduction
 
     def prob_flatten(self, input, target):
-        assert input.dim() in [4, 5]
-        num_class = input.size(1)
-        if input.dim() == 4:
-            input = input.permute(0, 2, 3, 1).contiguous()
-            input_flatten = input.view(-1, num_class)
-        elif input.dim() == 5:
-            input = input.permute(0, 2, 3, 4, 1).contiguous()
-            input_flatten = input.view(-1, num_class)
-        target_flatten = target.view(-1)
-        return input_flatten, target_flatten
+        if input.ndim not in (4, 5):
+            raise ValueError("Expected N,C,H,W or N,C,D,H,W probabilities")
+        labels = class_indices(input, target)
+        return input.movedim(1, -1).reshape(-1, input.size(1)), labels.reshape(-1)
 
     def lovasz_softmax_flat(self, inputs, targets):
-        num_classes = inputs.size(1)
+        if inputs.dtype in (torch.float16, torch.bfloat16):
+            inputs = inputs.float()
         losses = []
-        for c in range(num_classes):
-            target_c = (targets == c).float()
-            if num_classes == 1:
-                input_c = inputs[:, 0]
-            else:
-                input_c = inputs[:, c]
-            loss_c = (torch.autograd.Variable(target_c) - input_c).abs()
-            loss_c_sorted, loss_index = torch.sort(loss_c, 0, descending=True)
-            target_c_sorted = target_c[loss_index]
-            losses.append(torch.dot(loss_c_sorted, torch.autograd.Variable(lovasz_grad(target_c_sorted))))
+        for c in range(inputs.size(1)):
+            foreground = (targets == (1 if inputs.size(1) == 1 else c)).to(inputs)
+            errors, order = (foreground - inputs[:, c]).abs().sort(descending=True)
+            losses.append(torch.dot(errors, lovasz_grad(foreground[order])))
         losses = torch.stack(losses)
-
-        if self.reduction == 'none':
-            loss = losses
-        elif self.reduction == 'sum':
-            loss = losses.sum()
-        else:
-            loss = losses.mean()
-        return loss
+        if self.reduction == "none":
+            return losses
+        return losses.sum() if self.reduction == "sum" else losses.mean()
 
     def forward(self, inputs, targets):
-        # print(inputs.shape, targets.shape) # (batch size, class_num, x,y,z), (batch size, 1, x,y,z)
-        inputs, targets = self.prob_flatten(inputs, targets)
-        # print(inputs.shape, targets.shape)
-        losses = self.lovasz_softmax_flat(inputs, targets)
-        return losses
-
-
+        return self.lovasz_softmax_flat(*self.prob_flatten(inputs, targets))
