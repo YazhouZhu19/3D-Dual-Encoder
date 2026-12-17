@@ -1,0 +1,3 @@
+-r requirements.txt
+ruff==0.11.13
+SimpleITK>=2.3,<3
